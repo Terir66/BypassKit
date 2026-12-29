@@ -1,0 +1,19 @@
+﻿# данные и кэши
+data/
+*.log
+
+# Python / сборка
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+
+# личные ключи и сгенерированные файлы
+config.json
+cloudflare/worker.generated.js
+
+# готовые сборки, сторонние бинарники и генерируемые ассеты (распространяются через Releases)
+BypassKit/
+bin/
+assets/
