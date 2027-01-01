@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Обход DPI (ByeDPI / ciadpi): локальный SOCKS5-прокси с обманом DPI.
 
-Способы (строки аргументов ciadpi, как в NetFix Mobile) встроены в dpi_methods_data.py
-и могут обновляться из репозитория rupleide/NetFixMobile (GPL-3.0 — берутся только строки
-аргументов). Каждый способ проверяется автоматически: ciadpi запускается на локальном порту,
+Способы (строки аргументов ciadpi) встроены в dpi_methods_data.py: списки NetFix Mobile
+(GPL-3.0), ByeDPI Manager (romanvht/ByeDPIManager, GPL-3.0) и ByeByeDPI (romanvht/ByeByeDPI, GPL-3.0);
+актуальные списки NetFix Mobile дополнительно загружаются с GitHub (берутся только строки аргументов). Каждый способ проверяется автоматически: ciadpi запускается на локальном порту,
 и через него проверяются 13 хостов — YouTube (6) и Discord (7). Проверка идёт в режиме IP
 (curl --socks5 + --resolve), как это происходит в TUN: sing-box передаёт в SOCKS уже IP-адрес.
 
@@ -108,6 +108,20 @@ def normalize_args(args: str) -> str | None:
         elif t.startswith("-"):
             return None
     return " ".join(text.split())
+
+
+# В Windows-сборке ByeDPI опции --md5sig (-S) и --drop-sack (-Y) недоступны (только Linux);
+# при запуске на Windows они убираются, чтобы способ запускался (эффект этих опций там всё равно не работает).
+_WIN_UNSUPPORTED_FLAGS = {"-S", "--md5sig", "-Y", "--drop-sack"}
+
+
+def platform_args(norm: str) -> list[str]:
+    """Аргументы ciadpi для текущей ОС: на Windows без Linux-only флагов -S/--md5sig и -Y/--drop-sack."""
+    toks = shlex.split(norm)
+    if os.name == "nt":
+        filtered = [t for t in toks if t not in _WIN_UNSUPPORTED_FLAGS]
+        toks = filtered if filtered else ["-a1"]
+    return toks
 
 
 def parse_shared_text(text: str) -> tuple[str | None, str | None]:
@@ -301,11 +315,23 @@ def _resolve_ip(host: str) -> str:
         return ""
 
 
-def resolve_hosts() -> dict[str, str]:
-    """Резолвит все проверяемые хосты напрямую (как это делает система до подключения к SOCKS)."""
+_HOSTS_CACHE: dict = {"ts": 0.0, "ips": {}}
+_HOSTS_CACHE_TTL = 300.0
+
+
+def resolve_hosts(force: bool = False) -> dict[str, str]:
+    """Резолвит все проверяемые хосты напрямую (как это делает система до подключения к SOCKS).
+
+    Результат кэшируется на 5 минут, чтобы не тратить время на DNS перед каждой проверкой.
+    """
+    now = time.time()
+    if not force and _HOSTS_CACHE["ips"] and now - _HOSTS_CACHE["ts"] < _HOSTS_CACHE_TTL:
+        return dict(_HOSTS_CACHE["ips"])
     out: dict[str, str] = {}
     for _grp, host in CHECK_HOSTS:
         out[host] = _resolve_ip(host)
+    _HOSTS_CACHE["ts"] = now
+    _HOSTS_CACHE["ips"] = dict(out)
     return out
 
 
@@ -361,10 +387,10 @@ def _check_host(port: int, host: str, ip: str, timeout: float, cancel_event: thr
 
 
 def probe_method(args: str, port: int, idx: int = 0, cancel_event: threading.Event | None = None,
-                 timeout: float = 5.0, ips: dict[str, str] | None = None, retry_timeout: float = 7.5) -> dict:
+                 timeout: float = 4.0, ips: dict[str, str] | None = None, retry_timeout: float = 3.5) -> dict:
     """Проверяет один способ: запускает ciadpi и считает, сколько из 13 хостов отвечают.
 
-    Первый проход — timeout на хост; если способ близок к рабочему (ответило ≥ 8 хостов),
+    Первый проход — timeout на хост; если способ близок к рабочему (ответило ≥ 10 хостов),
     не ответившие хосты проверяются ещё раз с retry_timeout (разовые тайм-ауты).
     Возвращает {'ok', 'yt', 'dc', 'total', 'ms', 'err', 'fails', 'cancelled'}.
     """
@@ -397,7 +423,7 @@ def probe_method(args: str, port: int, idx: int = 0, cancel_event: threading.Eve
     t0 = time.time()
     try:
         logf = open(log_path, "wb")
-        proc = subprocess.Popen([CIADPI_EXE, "-i", "127.0.0.1", "-p", str(port)] + shlex.split(norm),
+        proc = subprocess.Popen([CIADPI_EXE, "-i", "127.0.0.1", "-p", str(port)] + platform_args(norm),
                                 cwd=DPI_DIR, stdout=logf, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
         deadline = time.time() + 2.5
         ready = False
@@ -428,7 +454,7 @@ def probe_method(args: str, port: int, idx: int = 0, cancel_event: threading.Eve
         checks = run_pass(hosts, timeout)
         cancelled = cancel_event is not None and cancel_event.is_set()
         first_ok = sum(1 for _g, _h, ok, _d in checks if ok)
-        if not cancelled and first_ok >= 8:
+        if not cancelled and first_ok >= 10:
             # разовые тайм-ауты: перепроверяем не ответившие хосты ещё раз
             failed = [(grp, host, (ips or {}).get(host, "")) for grp, host, ok, detail in checks
                       if not ok and detail != "отменено"]
@@ -540,7 +566,7 @@ class ByeDpiManager:
             cmd = [CIADPI_EXE, "-i", "127.0.0.1", "-p", str(use_port)]
             if ip:
                 cmd += ["-I", ip]
-            cmd += shlex.split(norm)
+            cmd += platform_args(norm)
             try:
                 self._log_file = open(self.log_path, "wb")
                 proc = subprocess.Popen(

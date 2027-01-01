@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Bypass Kit 0.1 — VPN-режим (TUN) поверх Tor Snowflake, Cloudflare Workers
+"""Bypass Kit 0.2 — VPN-режим (TUN) поверх Tor Snowflake, Cloudflare Workers
 или своего сервера (VLESS Reality, Hysteria2, TUIC, Trojan, Shadowsocks, VMess, AnyTLS),
 а также «Обход DPI» (ByeDPI/ciadpi): способы обмана DPI для YouTube и Discord
-с автопроверкой (13 хостов), автоподбором и обновлением списка способов с GitHub.
+с автопроверкой (13 хостов), автоподбором по всем способам и обновлением списка способов с GitHub.
+Версия 0.2: 165 встроенных способов (NetFix Mobile, ByeDPI Manager, ByeByeDPI); рабочим считается
+способ с 12+ сайтами из 13 (в т.ч. YouTube 5/6 + Discord 7/7); если при включённой проверке связи
+YouTube через выбранный способ не открылся, автоматически пробуются следующие лучшие способы.
 
 Оформление: тёмная боковая панель без логотипа, скруглённые карточки, большая круглая
 кнопка подключения, плитки способов подключения и переключатели; две темы — светлая
@@ -53,7 +56,7 @@ from byedpi_manager import ByeDpiManager  # noqa: E402
 from cloudflare_utils import WORKER_GENERATED, generate_worker_file, new_uuid, new_ws_path, normalize_worker_host  # noqa: E402
 
 APP_TITLE = "Обход блокировок"
-VERSION = "0.1"
+VERSION = "0.2"
 CONFIG_PATH = os.path.join(ROOT, "config.json")
 ICON_PATH = os.path.join(ROOT, "app.ico")
 DATA_DIR = os.path.join(ROOT, "data")
@@ -78,8 +81,9 @@ CHECK_HOSTS = [
 MODE_TITLES = {"tor": "Tor Snowflake", "cf": "Cloudflare Workers", "link": "Свой сервер", "dpi": "Обход DPI"}
 # Обход DPI: способы (аргументы ByeDPI) обновляются с GitHub не чаще раза в 12 часов
 DPI_REMOTE_TTL = 12 * 3600
-DPI_SCAN_WORKERS = 3
+DPI_SCAN_WORKERS = 6
 DPI_SCAN_PORT = 18950
+DPI_VERIFY_MAX_ATTEMPTS = 5   # сколько способов максимум перепробовать через VPN при проверке связи
 
 # Публичные списки бесплатных конфигураций, проверяемых на работу в РФ (обновляются каждый час-сутки).
 # Порядок важен: сначала источники с наибольшим числом рабочих и быстрых серверов — тогда «Подобрать»
@@ -123,6 +127,24 @@ THEME_TITLES = {"light": "Светлая", "dark": "Тёмная"}
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$")
 PROTO_NAMES = {"vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "shadowsocks": "Shadowsocks",
                "hysteria2": "Hysteria2", "tuic": "TUIC", "anytls": "AnyTLS"}
+
+
+def next_dpi_candidate(methods: list, results: dict, tried: list) -> tuple[int, dict] | None:
+    """Следующий лучший проверенный способ обхода DPI (по YouTube, затем по числу сайтов) из ещё не пробованных."""
+    tried_set = set(tried)
+    best_key, best = None, None
+    for i, mm in enumerate(methods):
+        if mm["args"] in tried_set:
+            continue
+        r = results.get(mm["args"])
+        if not r or not r.get("ok") or r.get("cancelled"):
+            continue
+        if int(r.get("total") or 0) <= 0:
+            continue
+        key = (int(r.get("yt") or 0), int(r.get("total") or 0), -int(r.get("ms") or 0))
+        if best_key is None or key > best_key:
+            best_key, best = key, (i, mm)
+    return best
 
 
 def split_direct_rules(text: str) -> tuple[list[str], list[str], list[str]]:
@@ -1745,8 +1767,9 @@ class BypassApp:
         if not r.get("ok"):
             return (f"Ошибка проверки: {r.get('err') or 'не удалось запустить ciadpi'}"[:64], RED, ERR_BG, ERR_BORDER, RED)
         yt, dc, total = int(r.get("yt", 0)), int(r.get("dc", 0)), int(r.get("total", 0))
-        if total >= 13:
-            return (f"Работает · сайты 13 из 13 · YouTube {yt}/6 · Discord {dc}/7", GREEN, OK_BG, OK_BORDER, GREEN)
+        # 12 из 13 — уже рабочий способ: YouTube 6/6 + Discord 6/7 либо YouTube 5/6 + Discord 7/7
+        if total >= 12:
+            return (f"Работает · сайты {total} из 13 · YouTube {yt}/6 · Discord {dc}/7", GREEN, OK_BG, OK_BORDER, GREEN)
         if total > 0:
             return (f"Работает частично · сайты {total} из 13 · YouTube {yt}/6 · Discord {dc}/7",
                     AMBER_TEXT, WARN_BG, WARN_BORDER, AMBER)
@@ -1919,11 +1942,13 @@ class BypassApp:
                         if not q:
                             return
                         k, mm = q.pop(0)
-                    r = byedpi_mod.probe_method(mm["args"], port, k, cancel_event=cancel, timeout=5.0, ips=ips)
+                    r = byedpi_mod.probe_method(mm["args"], port, k, cancel_event=cancel, timeout=4.0,
+                                                retry_timeout=3.5, ips=ips)
                     if r.get("cancelled") and not r.get("total"):
                         return
                     self.events.put(("dpi_result", seq, k, mm["args"], r))
-                    if int(r.get("total") or 0) >= 13:
+                    # 12+ из 13 (в т.ч. YouTube 5/6 + Discord 7/7) — способ рабочий, подбор останавливаем
+                    if int(r.get("total") or 0) >= 12:
                         cancel.set()
                         with lock:
                             q.clear()
@@ -1969,9 +1994,11 @@ class BypassApp:
             self._append_log(f"[ошибка] {name}: {res.get('err') or 'не удалось проверить'}")
         elif not res.get("cancelled") or res.get("total"):
             yt, dc, total, ms = int(res.get("yt", 0)), int(res.get("dc", 0)), int(res.get("total", 0)), int(res.get("ms", 0))
-            mark = "OK " if total >= 13 else "нет"
+            mark = "OK " if total >= 12 else "нет"
             tail = " (прервано)" if res.get("cancelled") else ""
-            self._append_log(f"[{mark}] {name}: сайты {total}/13 (YouTube {yt}/6, Discord {dc}/7) · {ms / 1000:.1f} с{tail}")
+            fails = [str(h) for h in (res.get("fails") or []) if h]
+            fails_txt = (" · не прошли: " + ", ".join(fails[:3])) if fails else ""
+            self._append_log(f"[{mark}] {name}: сайты {total}/13 (YouTube {yt}/6, Discord {dc}/7) · {ms / 1000:.1f} с{tail}{fails_txt}")
             if res.get("ok") and not res.get("cancelled"):
                 cand = (total, -ms, k, res)
                 if self._dpi_best is None or (cand[0], cand[1]) > (self._dpi_best[0], self._dpi_best[1]):
@@ -1986,24 +2013,24 @@ class BypassApp:
             self._refresh_status(force=True)
             return
         tested = sorted(set(k for k in self._dpi_run_idx if 0 <= k < len(self.dpi_methods)))
-        best_idx, best_res = None, None
+        best_idx, best_res, best_key = None, None, None
         for k in tested:
             r = self.dpi_results.get(self.dpi_methods[k]["args"])
             if not r or not r.get("ok") or r.get("cancelled"):
                 continue
-            if best_res is None or (int(r.get("total", 0)), -int(r.get("ms", 0))) > (int(best_res.get("total", 0)), -int(best_res.get("ms", 0))):
-                best_idx, best_res = k, r
+            key = (int(r.get("total", 0)), int(r.get("yt", 0)), -int(r.get("ms", 0)))
+            if best_key is None or key > best_key:
+                best_key, best_idx, best_res = key, k, r
         if best_res is not None:
             m = self.dpi_methods[best_idx]
             yt, dc, tt = int(best_res.get("yt", 0)), int(best_res.get("dc", 0)), int(best_res.get("total", 0))
             if single:
                 self._append_log(f"Проверка «{m['name']}»: сайты {tt} из 13 (YouTube {yt}/6, Discord {dc}/7).")
-                if self._dpi_scan_auto and tt < 13:
-                    self._dpi_scan_auto = False
-                    self._append_log("Способ не набрал 13 из 13 — подбираю лучший автоматически…")
-                    self._refresh_status(force=True)
-                    self._start_dpi_scan(single=False, auto=True)
-                    return
+                if tt < 12:
+                    if tt <= 0:
+                        self._append_log("Способ не работает — нажмите «Подобрать», чтобы найти рабочий.")
+                    else:
+                        self._append_log("Способ работает частично — нажмите «Подобрать», чтобы найти лучший.")
             else:
                 if best_idx != self.dpi_selected or self.cfg.get("dpi_method") != m["args"]:
                     self.dpi_selected = best_idx
@@ -2011,11 +2038,10 @@ class BypassApp:
                     self.cfg["dpi_method_name"] = m["name"]
                     save_config(self.cfg)
                 self._append_log(
-                    f"Подбор способа завершён: проверено {len(tested)}, лучший — «{m['name']}» — сайты {tt} из 13 "
+                    f"Подбор способа завершён: проверено {len(tested)} из {total}, лучший — «{m['name']}» — сайты {tt} из 13 "
                     f"(YouTube {yt}/6, Discord {dc}/7), {int(best_res.get('ms', 0)) / 1000:.1f} с.")
-                if tt < 13:
-                    self._append_log("Ни один способ не набрал 13 из 13 — выбран лучший из проверенных. "
-                                     "Попробуйте «Подобрать» позже или добавьте свой способ.")
+                if tt < 12:
+                    self._append_log("Способ с 12 из 13 сайтов не найден — выбран лучший из проверенных (дальше проверю его через VPN).")
         elif single or not self._dpi_cancel.is_set():
             self._append_log("Не удалось проверить способ — проверьте bin/byedpi/ciadpi.exe и интернет.")
         self._dpi_scan_auto = False
@@ -2855,48 +2881,72 @@ class BypassApp:
             verify = bool(self.cfg.get("verify_after_connect", True))
 
             def work_dpi():
-                # 1) физический IP вычисляем до поднятия TUN: ciadpi запускается с «-I <ip>»,
-                #    чтобы его пакеты с обманом DPI уходили в сеть напрямую, а не в TUN;
-                conn_ip = local_source_ip()
-                ok_b = self.byedpi.start(dpi_args, dpi_port, conn_ip=conn_ip)
-                if cancel.is_set():
-                    self.byedpi.stop()
-                    self.singbox.stop()
-                    self.events.put(("started", "dpi", False, "отменено"))
-                    return
-                if not ok_b:
-                    self.events.put(("started", "dpi", False, self.byedpi.status))
-                    return
-                # 2) TUN → SOCKS5 ciadpi (127.0.0.1:<порт>)
-                ok_s = self.singbox.start_dpi(self.byedpi.port, adv=adv)
-                if cancel.is_set():
-                    self.byedpi.stop()
-                    self.singbox.stop()
-                    self.events.put(("started", "dpi", False, "отменено"))
-                    return
-                if not ok_s:
-                    detail = self.singbox.read_log(300).replace("\n", " | ")
-                    self.byedpi.stop()
-                    self.singbox.stop()
-                    self.events.put(("started", "dpi", False, self.singbox.status + (f": {detail}" if detail else "")))
-                    return
-                if not verify:
-                    self.events.put(("started", "dpi", True, ""))
-                    return
-                # 3) проверяем, что YouTube действительно открывается через TUN с этим способом
-                code, _sec, _err = curl_direct("https://www.youtube.com/", timeout=12)
-                if cancel.is_set():
-                    self.byedpi.stop()
-                    self.singbox.stop()
-                    self.events.put(("started", "dpi", False, "отменено"))
-                    return
-                if code in ("200", "301", "302"):
-                    self.events.put(("started", "dpi", True, ""))
-                else:
-                    self.byedpi.stop()
-                    self.singbox.stop()
-                    self.events.put(("started", "dpi", False,
-                                     "YouTube не открывается через выбранный способ — нажмите «Подобрать» или выберите другой способ"))
+                # При включённой проверке связи: если YouTube через выбранный способ не открылся,
+                # автоматически пробуем следующие лучшие способы из уже проверенных (до DPI_VERIFY_MAX_ATTEMPTS).
+                cur = m
+                tried = [dpi_args]
+                attempts = 0
+                while True:
+                    attempts += 1
+                    fail_msg = ""
+                    # 1) физический IP вычисляем до поднятия TUN: ciadpi запускается с «-I <ip>»,
+                    #    чтобы его пакеты с обманом DPI уходили в сеть напрямую, а не в TUN;
+                    conn_ip = local_source_ip()
+                    ok_b = self.byedpi.start(cur["args"], dpi_port, conn_ip=conn_ip)
+                    if cancel.is_set():
+                        self.byedpi.stop()
+                        self.singbox.stop()
+                        self.events.put(("started", "dpi", False, "отменено"))
+                        return
+                    if not ok_b:
+                        fail_msg = self.byedpi.status
+                    else:
+                        # 2) TUN → SOCKS5 ciadpi (127.0.0.1:<порт>)
+                        ok_s = self.singbox.start_dpi(self.byedpi.port, adv=adv)
+                        if cancel.is_set():
+                            self.byedpi.stop()
+                            self.singbox.stop()
+                            self.events.put(("started", "dpi", False, "отменено"))
+                            return
+                        if not ok_s:
+                            detail = self.singbox.read_log(300).replace("\n", " | ")
+                            self.byedpi.stop()
+                            self.singbox.stop()
+                            fail_msg = self.singbox.status + (f": {detail}" if detail else "")
+                        elif not verify:
+                            self.events.put(("started", "dpi", True, ""))
+                            return
+                        else:
+                            # 3) проверяем, что YouTube действительно открывается через TUN с этим способом
+                            code, _sec, err = curl_direct("https://www.youtube.com/", timeout=12)
+                            if cancel.is_set():
+                                self.byedpi.stop()
+                                self.singbox.stop()
+                                self.events.put(("started", "dpi", False, "отменено"))
+                                return
+                            if code in ("200", "301", "302"):
+                                self.events.put(("started", "dpi", True, ""))
+                                return
+                            self.events.put(("log", "YouTube через VPN не открылся: HTTP " + (code or "—")
+                                             + (f" ({str(err)[:80]})" if err else "")))
+                            self.byedpi.stop()
+                            self.singbox.stop()
+                            fail_msg = "YouTube не открывается через выбранный способ — нажмите «Подобрать» или выберите другой способ"
+                    # не прошло — берём следующий способ из проверенных
+                    nxt = (next_dpi_candidate(self.dpi_methods, self.dpi_results, tried)
+                           if (verify and attempts < DPI_VERIFY_MAX_ATTEMPTS) else None)
+                    if nxt is None:
+                        if verify and attempts > 1:
+                            fail_msg = (f"YouTube не открывается ни через один из проверенных способов ({len(tried)} шт.) — "
+                                        "нажмите «Подобрать» или используйте «Свой сервер»")
+                        self.events.put(("started", "dpi", False, fail_msg))
+                        return
+                    nxt_idx, nxt_m = nxt
+                    tried.append(nxt_m["args"])
+                    self.events.put(("log", f"Способ «{cur['name']}» не прошёл проверку — пробую «{nxt_m['name']}» "
+                                            f"(попытка {attempts + 1} из {DPI_VERIFY_MAX_ATTEMPTS})…"))
+                    self.events.put(("dpi_fallback", nxt_idx, nxt_m["args"], nxt_m["name"]))
+                    cur = nxt_m
 
             threading.Thread(target=work_dpi, daemon=True, name="dpi-start").start()
 
@@ -3006,6 +3056,14 @@ class BypassApp:
                 elif kind == "dpi_scan_done":
                     _, seq, single, total = ev
                     self._finish_dpi_scan(seq, single, total)
+                elif kind == "dpi_fallback":
+                    _, idx, args, name = ev
+                    if 0 <= idx < len(self.dpi_methods):
+                        self.dpi_selected = idx
+                        self.cfg["dpi_method"] = args
+                        self.cfg["dpi_method_name"] = name
+                        save_config(self.cfg)
+                    self._refresh_status(force=True)
                 elif kind == "dpi_remote":
                     _, seq, items, err, auto = ev
                     self._on_dpi_remote(seq, items, err, auto)
